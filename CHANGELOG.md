@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Recheck MARKET orders against the current price right before submission. The planned reference price can be up to five minutes old, so a price rise could pass the buying-power check and the single-order cap. The order is blocked when the current price cannot be read.
+
 ## 0.13.0
 
 ### Pre-trade facts and order-flow design

@@ -30,7 +30,7 @@ from toss_market_terminal.live_order import (
     live_approval_phrase,
 )
 from toss_market_terminal.live_ticket import LiveApprovalScreen
-from toss_market_terminal.models import BuyingPower, OpenOrder, OpenOrdersPage
+from toss_market_terminal.models import BuyingPower, OpenOrder, OpenOrdersPage, Price
 from toss_market_terminal.order_preview import OrderSide, OrderType, build_preview
 from toss_market_terminal.tui import TossMarketApp
 
@@ -711,3 +711,52 @@ async def test_live_runtime_flag_with_env_off_never_opens_approval_modal(
         assert app.last_paper_preview is not None
         messages = [notification.message for notification in app._notifications]
         assert any("환경 게이트" in message for message in messages)
+
+
+@pytest.mark.parametrize(
+    ("price", "sent"),
+    [
+        (Price("AAPL", Decimal("41"), "USD", None), 1),
+        (Price("AAPL", Decimal("501"), "USD", None), 0),  # above the 500 USD buying power
+        (Price("MSFT", Decimal("40"), "USD", None), 0),
+        (None, 0),
+    ],
+)
+async def test_market_order_is_rechecked_at_the_current_price(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, price: Price | None, sent: int
+) -> None:
+    monkeypatch.setenv("TOSS_ENABLE_MANUAL_LIVE_ORDERS", "1")
+    transport = RecordingTransport()
+    app = make_live_app(tmp_path, transport)
+
+    async def price_loader(symbol: str) -> Price:
+        assert symbol == "AAPL"
+        if price is None:
+            raise RuntimeError("quote unavailable")
+        return price
+
+    app.price_loader = price_loader
+    market_plan = create_live_plan(
+        build_preview(
+            account_no="*******8901",
+            account_seq=1,
+            symbol="AAPL",
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            quantity="1",
+            reference_last_price="40",
+            holding_quantity="5",
+            cash_buying_power="500",
+            market="us",
+            currency="USD",
+        ),
+        datetime.now(UTC),
+        ttl_seconds=300,
+    )
+
+    async with app.run_test(size=(90, 30)):
+        await app._submit_live_plan(
+            market_plan, live_approval_phrase(build_live_packet(market_plan))
+        )
+
+    assert len(transport.packets) == sent

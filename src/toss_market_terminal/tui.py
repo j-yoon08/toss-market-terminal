@@ -66,6 +66,7 @@ from .models import (
     OpenOrdersPage,
     Orderbook,
     PortfolioSnapshot,
+    Price,
     Trade,
     find_open_order_duplicates,
 )
@@ -73,6 +74,7 @@ from .order_preview import (
     OrderPreview,
     OrderPreviewError,
     OrderSide,
+    OrderType,
     PaperPreviewService,
     canonical_decimal_text,
 )
@@ -815,6 +817,7 @@ class TossMarketApp(App[int]):
         self.account_context_loader: Callable[[str], Awaitable[AccountContext]] | None = None
         self.open_orders_loader: Callable[[int, str], Awaitable[OpenOrdersPage]] | None = None
         self.access_token_loader: Callable[[], Awaitable[str]] | None = None
+        self.price_loader: Callable[[str], Awaitable[Price]] | None = None
         # 미리보기 생성 서비스 팩토리(순수 도메인 PaperPreviewService). 테스트 대체 가능.
         self.paper_preview_service_factory: Callable[[], PaperPreviewService] | None = None
         # Phase-1 포트폴리오 상태(계좌 읽기 전용, GET만). 마지막 성공 스냅샷을
@@ -1450,6 +1453,13 @@ class TossMarketApp(App[int]):
             raise RuntimeError("client-unavailable")
         return await self.client.open_orders(account_seq, symbol)
 
+    async def _load_price(self, symbol: str) -> Price:
+        if self.price_loader is not None:
+            return await self.price_loader(symbol)
+        if self.client is None:
+            raise RuntimeError("client-unavailable")
+        return await self.client.price(symbol)
+
     async def _load_access_token(self) -> str:
         if self.access_token_loader is not None:
             return await self.access_token_loader()
@@ -1458,9 +1468,16 @@ class TossMarketApp(App[int]):
         return await self.client.access_token()
 
     def _revalidate_live_preview(
-        self, plan: LiveOrderPlan, context: AccountContext
+        self,
+        plan: LiveOrderPlan,
+        context: AccountContext,
+        market_price: Price | None = None,
     ) -> OrderPreview:
-        """Re-run paper risk checks against a fresh account snapshot."""
+        """Re-run paper risk checks against a fresh account snapshot.
+
+        A MARKET order is also checked at ``market_price``: its planned reference
+        price may be minutes old, so it cannot bound the amount on its own.
+        """
 
         intent = plan.intent
         if (
@@ -1477,22 +1494,36 @@ class TossMarketApp(App[int]):
             if self.paper_preview_service_factory is not None
             else PaperPreviewService()
         )
-        fresh = service.create_preview(
-            account_no=context.account.masked_account_no,
-            account_seq=context.account.account_seq,
-            symbol=intent.symbol,
-            side=intent.side,
-            order_type=intent.order_type,
-            quantity=canonical_decimal_text(intent.quantity),
-            reference_last_price=canonical_decimal_text(intent.reference_last_price),
-            holding_quantity=canonical_decimal_text(context.holding_quantity),
-            cash_buying_power=canonical_decimal_text(context.buying_power.cash_buying_power),
-            limit_price=(
-                None if intent.limit_price is None else canonical_decimal_text(intent.limit_price)
-            ),
-            market=intent.market,
-            currency=intent.currency,
-        )
+
+        def preview_at(reference_price: Decimal) -> OrderPreview:
+            return service.create_preview(
+                account_no=context.account.masked_account_no,
+                account_seq=context.account.account_seq,
+                symbol=intent.symbol,
+                side=intent.side,
+                order_type=intent.order_type,
+                quantity=canonical_decimal_text(intent.quantity),
+                reference_last_price=canonical_decimal_text(reference_price),
+                holding_quantity=canonical_decimal_text(context.holding_quantity),
+                cash_buying_power=canonical_decimal_text(context.buying_power.cash_buying_power),
+                limit_price=(
+                    None
+                    if intent.limit_price is None
+                    else canonical_decimal_text(intent.limit_price)
+                ),
+                market=intent.market,
+                currency=intent.currency,
+            )
+
+        if intent.order_type is OrderType.MARKET:
+            if (
+                market_price is None
+                or market_price.symbol != intent.symbol
+                or market_price.currency != intent.currency
+            ):
+                raise OrderPreviewError("실행 직전 현재가를 확인할 수 없습니다.")
+            preview_at(market_price.last_price)
+        fresh = preview_at(intent.reference_last_price)
         if fresh.fingerprint != plan.preview_fingerprint:
             raise OrderPreviewError("실행 직전 미리보기 지문이 계획과 일치하지 않습니다.")
         return fresh
@@ -1552,7 +1583,12 @@ class TossMarketApp(App[int]):
 
             try:
                 fresh_context = await self._load_account_context(plan.intent.symbol)
-                self._revalidate_live_preview(plan, fresh_context)
+                market_price = (
+                    await self._load_price(plan.intent.symbol)
+                    if plan.intent.order_type is OrderType.MARKET
+                    else None
+                )
+                self._revalidate_live_preview(plan, fresh_context, market_price)
                 open_page = await self._load_open_orders(
                     plan.intent.account_seq, plan.intent.symbol
                 )
