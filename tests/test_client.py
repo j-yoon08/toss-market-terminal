@@ -765,3 +765,53 @@ async def test_401_recovery_never_leaks_token_or_body_on_final_failure() -> None
     assert "invalid-token" in str(caught.value)
     assert secret not in str(caught.value)
     assert "stale-token" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_held_token_is_not_replaced_by_a_concurrent_get() -> None:
+    events: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth2/token":
+            events.append("token issued")
+            return httpx.Response(200, json={"access_token": "fresh-token", "expires_in": 3600})
+        if request.headers["authorization"] != "Bearer fresh-token":
+            events.append("get rejected")
+            return httpx.Response(401, json={"error": "invalid-token"})
+        row = {"symbol": "AAPL", "lastPrice": "1", "currency": "USD", "timestamp": None}
+        return httpx.Response(200, json={"result": [row]})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://openapi.tossinvest.com"
+    ) as http_client:
+        client = TossMarketClient(
+            Credentials("tsck_live_test", "tssk_live_test"), http_client=http_client
+        )
+        _seed_stale_token(client)
+        async with client.hold_token() as token:
+            assert token == "stale-token"
+            get = asyncio.create_task(client.price("AAPL"))
+            await asyncio.sleep(0.05)
+            events.append("released")
+        await asyncio.wait_for(get, timeout=5)
+
+    assert events == ["get rejected", "released", "token issued"]
+
+
+@pytest.mark.asyncio
+async def test_hold_replaces_a_token_that_could_expire_during_the_order() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/oauth2/token"
+        return httpx.Response(200, json={"access_token": "fresh-token", "expires_in": 3600})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://openapi.tossinvest.com"
+    ) as http_client:
+        client = TossMarketClient(
+            Credentials("tsck_live_test", "tssk_live_test"), http_client=http_client
+        )
+        _seed_stale_token(client)
+        client._token_refresh_margin = 1.0
+        client._token_expires_at = time.monotonic() + 20
+        async with client.hold_token() as token:
+            assert token == "fresh-token"

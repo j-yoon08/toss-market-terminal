@@ -4,7 +4,8 @@ import asyncio
 import os
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -66,6 +67,7 @@ from .models import (
     OpenOrdersPage,
     Orderbook,
     PortfolioSnapshot,
+    Price,
     Trade,
     find_open_order_duplicates,
 )
@@ -73,6 +75,7 @@ from .order_preview import (
     OrderPreview,
     OrderPreviewError,
     OrderSide,
+    OrderType,
     PaperPreviewService,
     canonical_decimal_text,
 )
@@ -810,11 +813,13 @@ class TossMarketApp(App[int]):
         self._ticket_open_lock = asyncio.Lock()
         self._live_submit_lock = asyncio.Lock()
         self._live_attempted_fingerprints: set[str] = set()
+        self._live_unresolved_orders: set[tuple[str, OrderSide]] = set()
         # 테스트 주입 지점(connect_live=False). 실제 앱은 v0.6 읽기 전용
         # account_context만 이 경로로 호출한다.
         self.account_context_loader: Callable[[str], Awaitable[AccountContext]] | None = None
         self.open_orders_loader: Callable[[int, str], Awaitable[OpenOrdersPage]] | None = None
         self.access_token_loader: Callable[[], Awaitable[str]] | None = None
+        self.price_loader: Callable[[str], Awaitable[Price]] | None = None
         # 미리보기 생성 서비스 팩토리(순수 도메인 PaperPreviewService). 테스트 대체 가능.
         self.paper_preview_service_factory: Callable[[], PaperPreviewService] | None = None
         # Phase-1 포트폴리오 상태(계좌 읽기 전용, GET만). 마지막 성공 스냅샷을
@@ -1450,17 +1455,34 @@ class TossMarketApp(App[int]):
             raise RuntimeError("client-unavailable")
         return await self.client.open_orders(account_seq, symbol)
 
-    async def _load_access_token(self) -> str:
-        if self.access_token_loader is not None:
-            return await self.access_token_loader()
+    async def _load_price(self, symbol: str) -> Price:
+        if self.price_loader is not None:
+            return await self.price_loader(symbol)
         if self.client is None:
             raise RuntimeError("client-unavailable")
-        return await self.client.access_token()
+        return await self.client.price(symbol)
+
+    @asynccontextmanager
+    async def _hold_access_token(self) -> AsyncIterator[str]:
+        if self.access_token_loader is not None:
+            yield await self.access_token_loader()
+            return
+        if self.client is None:
+            raise RuntimeError("client-unavailable")
+        async with self.client.hold_token() as token:
+            yield token
 
     def _revalidate_live_preview(
-        self, plan: LiveOrderPlan, context: AccountContext
+        self,
+        plan: LiveOrderPlan,
+        context: AccountContext,
+        market_price: Price | None = None,
     ) -> OrderPreview:
-        """Re-run paper risk checks against a fresh account snapshot."""
+        """Re-run paper risk checks against a fresh account snapshot.
+
+        A MARKET order is also checked at ``market_price``: its planned reference
+        price may be minutes old, so it cannot bound the amount on its own.
+        """
 
         intent = plan.intent
         if (
@@ -1477,22 +1499,39 @@ class TossMarketApp(App[int]):
             if self.paper_preview_service_factory is not None
             else PaperPreviewService()
         )
-        fresh = service.create_preview(
-            account_no=context.account.masked_account_no,
-            account_seq=context.account.account_seq,
-            symbol=intent.symbol,
-            side=intent.side,
-            order_type=intent.order_type,
-            quantity=canonical_decimal_text(intent.quantity),
-            reference_last_price=canonical_decimal_text(intent.reference_last_price),
-            holding_quantity=canonical_decimal_text(context.holding_quantity),
-            cash_buying_power=canonical_decimal_text(context.buying_power.cash_buying_power),
-            limit_price=(
-                None if intent.limit_price is None else canonical_decimal_text(intent.limit_price)
-            ),
-            market=intent.market,
-            currency=intent.currency,
-        )
+
+        def preview_at(reference_price: Decimal) -> OrderPreview:
+            return service.create_preview(
+                account_no=context.account.masked_account_no,
+                account_seq=context.account.account_seq,
+                symbol=intent.symbol,
+                side=intent.side,
+                order_type=intent.order_type,
+                quantity=canonical_decimal_text(intent.quantity),
+                reference_last_price=canonical_decimal_text(reference_price),
+                holding_quantity=canonical_decimal_text(context.holding_quantity),
+                cash_buying_power=canonical_decimal_text(context.buying_power.cash_buying_power),
+                limit_price=(
+                    None
+                    if intent.limit_price is None
+                    else canonical_decimal_text(intent.limit_price)
+                ),
+                market=intent.market,
+                currency=intent.currency,
+            )
+
+        if intent.order_type is OrderType.MARKET:
+            tick = market_price and self._tick_monotonic_for_timestamp(market_price.timestamp)
+            if (
+                market_price is None
+                or tick is None
+                or time.monotonic() - tick > self.price_stale_seconds
+                or normalize_symbol(market_price.symbol) != intent.symbol
+                or market_price.currency != intent.currency
+            ):
+                raise OrderPreviewError("실행 직전 현재가를 확인할 수 없습니다.")
+            preview_at(market_price.last_price)
+        fresh = preview_at(intent.reference_last_price)
         if fresh.fingerprint != plan.preview_fingerprint:
             raise OrderPreviewError("실행 직전 미리보기 지문이 계획과 일치하지 않습니다.")
         return fresh
@@ -1550,52 +1589,72 @@ class TossMarketApp(App[int]):
                 )
                 return
 
-            try:
-                fresh_context = await self._load_account_context(plan.intent.symbol)
-                self._revalidate_live_preview(plan, fresh_context)
-                open_page = await self._load_open_orders(
-                    plan.intent.account_seq, plan.intent.symbol
-                )
-                duplicates = find_open_order_duplicates(
-                    open_page.orders, plan.intent.symbol, plan.intent.side.value
-                )
-                if duplicates:
-                    self.notify(
-                        "같은 종목·방향의 미체결 주문이 있어 새 주문을 차단했습니다.",
-                        title="LIVE ORDER BLOCKED",
-                        severity="error",
-                    )
-                    return
-                await asyncio.to_thread(self.live_audit_log.prepare)
-                access_token = await self._load_access_token()
-            except Exception:
+            order_key = (plan.intent.symbol, plan.intent.side)
+            if order_key in self._live_unresolved_orders:
+                # The client order ID covers the reference price, so a new ticket gets a new
+                # ID and the broker would not recognise it as a repeat of the unknown order.
                 self.notify(
-                    "실행 직전 안전 점검에 실패해 주문을 전송하지 않았습니다.",
+                    "같은 종목·방향의 이전 주문 결과를 확인하지 못했습니다. "
+                    "토스 앱에서 주문 내역을 확인한 뒤 프로그램을 다시 시작하세요.",
                     title="LIVE ORDER BLOCKED",
                     severity="error",
                 )
                 return
 
-            # Reserve before crossing the mutation boundary. Any later uncertainty is no-retry.
-            self._live_attempted_fingerprints.add(plan.preview_fingerprint)
-            cancellation = _CancellationState()
-            try:
-                outcome, audit_records, close_failed = await _to_thread_uninterruptibly(
-                    cancellation,
-                    _submit_live_plan_once,
-                    plan,
-                    approval_phrase,
-                    access_token,
-                    plan.intent.account_seq,
-                    self.live_transport_factory,
-                )
-            except Exception:
-                self.notify(
-                    "제출 결과를 확인할 수 없습니다. 재시도하지 말고 주문 내역을 확인하세요.",
-                    title="LIVE ORDER AMBIGUOUS",
-                    severity="error",
-                )
-                return
+            async with AsyncExitStack() as token_hold:
+                try:
+                    fresh_context = await self._load_account_context(plan.intent.symbol)
+                    market_price = (
+                        await self._load_price(plan.intent.symbol)
+                        if plan.intent.order_type is OrderType.MARKET
+                        else None
+                    )
+                    self._revalidate_live_preview(plan, fresh_context, market_price)
+                    open_page = await self._load_open_orders(
+                        plan.intent.account_seq, plan.intent.symbol
+                    )
+                    duplicates = find_open_order_duplicates(
+                        open_page.orders, plan.intent.symbol, plan.intent.side.value
+                    )
+                    if duplicates:
+                        self.notify(
+                            "같은 종목·방향의 미체결 주문이 있어 새 주문을 차단했습니다.",
+                            title="LIVE ORDER BLOCKED",
+                            severity="error",
+                        )
+                        return
+                    await asyncio.to_thread(self.live_audit_log.prepare)
+                    # Keep this last: from here to the end of the POST no GET may replace the token.
+                    access_token = await token_hold.enter_async_context(self._hold_access_token())
+                except Exception:
+                    self.notify(
+                        "실행 직전 안전 점검에 실패해 주문을 전송하지 않았습니다.",
+                        title="LIVE ORDER BLOCKED",
+                        severity="error",
+                    )
+                    return
+
+                # Reserve before crossing the mutation boundary. Any later uncertainty is no-retry.
+                self._live_attempted_fingerprints.add(plan.preview_fingerprint)
+                self._live_unresolved_orders.add(order_key)
+                cancellation = _CancellationState()
+                try:
+                    outcome, audit_records, close_failed = await _to_thread_uninterruptibly(
+                        cancellation,
+                        _submit_live_plan_once,
+                        plan,
+                        approval_phrase,
+                        access_token,
+                        plan.intent.account_seq,
+                        self.live_transport_factory,
+                    )
+                except Exception:
+                    self.notify(
+                        "제출 결과를 확인할 수 없습니다. 재시도하지 말고 주문 내역을 확인하세요.",
+                        title="LIVE ORDER AMBIGUOUS",
+                        severity="error",
+                    )
+                    return
 
             audit_failed = False
             for record in audit_records:
@@ -1606,6 +1665,8 @@ class TossMarketApp(App[int]):
                 except LiveAuditLogError:
                     audit_failed = True
             self.last_live_outcome = outcome
+            if not isinstance(outcome, LiveOrderAmbiguous):
+                self._live_unresolved_orders.discard(order_key)
 
             if close_failed:
                 self.notify(
