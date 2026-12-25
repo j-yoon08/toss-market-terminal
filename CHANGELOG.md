@@ -2,9 +2,10 @@
 
 ## Unreleased
 
-- Recheck MARKET orders against the current price right before submission. The planned reference price can be up to five minutes old, so a price rise could pass the buying-power check and the single-order cap. The order is blocked when the current price cannot be read.
+- Recheck MARKET orders against the current price right before submission. The planned reference price can be up to five minutes old, so a price rise could pass the buying-power check and the single-order cap. The order is blocked when the current price cannot be read or is stale.
 - Hold the OAuth token during a live order POST. A background read that got a 401 or reached the refresh margin could issue a new token, which invalidates the one the order was using.
 - Reconnect the price stream once with a new token when the handshake returns 401.
+- Block further orders for the same symbol and side after an order whose result is unknown, until the program is restarted. A new ticket has a new client order ID when the reference price moved, so neither the program nor the broker recognised it as a repeat.
 
 ## 0.13.0
 

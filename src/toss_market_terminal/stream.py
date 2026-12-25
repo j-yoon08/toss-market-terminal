@@ -138,6 +138,7 @@ class TossMarketStream:
                     proxy=None,
                 ) as websocket:
                     await websocket.send(json.dumps(declaration, separators=(",", ":")))
+                    token_replaced = False
                     yield StreamStatus("connected")
                     keepalive = asyncio.create_task(self._keepalive(websocket))
                     try:
@@ -165,7 +166,6 @@ class TossMarketStream:
                                     # healthy subscription. Only reset exponential backoff
                                     # after the server acknowledges the requested topics.
                                     attempt = 0
-                                    token_replaced = False
                                 if event.state == "error":
                                     raise ConnectionError("stream-error")
                                 if event.state == "rejected":

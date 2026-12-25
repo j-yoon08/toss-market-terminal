@@ -342,3 +342,20 @@ async def test_replaced_token_on_handshake_recovers_once(
         "Bearer fake-token",
         "Bearer replaced-token",
     ]
+
+
+async def test_each_new_connection_may_recover_from_a_replaced_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from toss_market_terminal import stream as stream_module
+
+    def refused() -> FakeConnection:
+        return FakeConnection(open_error=InvalidStatus(FakeResponse(401)))  # type: ignore[arg-type]
+
+    dropped = FakeConnection(websocket=FakeWebSocket([ConnectionClosedOK(None, None)]))
+    connections = [refused(), dropped, refused(), refused()]
+    fake_connect, client, _ = _patch_stream(monkeypatch, stream_module, connections)
+    events = [event async for event in TossMarketStream(client).events("AAPL", "us")]  # type: ignore[arg-type]
+
+    assert events[-1] == StreamStatus("auth_error", "websocket_http_401")
+    assert len(fake_connect.calls) == 4

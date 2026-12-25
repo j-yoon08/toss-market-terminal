@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -719,24 +719,37 @@ async def test_live_runtime_flag_with_env_off_never_opens_approval_modal(
 @pytest.mark.parametrize(
     ("price", "sent"),
     [
-        (Price("AAPL", Decimal("41"), "USD", None), 1),
-        (Price("AAPL", Decimal("501"), "USD", None), 0),  # above the 500 USD buying power
-        (Price("MSFT", Decimal("40"), "USD", None), 0),
+        (("AAPL", "41", "USD", 0), 1),
+        (("aapl", "41", "USD", 0), 1),
+        (("AAPL", "101", "USD", 0), 0),  # above the 100 USD single-order cap only
+        (("AAPL", "501", "USD", 0), 0),  # above the 500 USD buying power
+        (("MSFT", "40", "USD", 0), 0),
+        (("AAPL", "41", "KRW", 0), 0),
+        (("AAPL", "41", "USD", 3600), 0),
+        (("AAPL", "41", "USD", None), 0),
         (None, 0),
     ],
 )
 async def test_market_order_is_rechecked_at_the_current_price(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, price: Price | None, sent: int
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    price: tuple[str, str, str, int | None] | None,
+    sent: int,
 ) -> None:
     monkeypatch.setenv("TOSS_ENABLE_MANUAL_LIVE_ORDERS", "1")
     transport = RecordingTransport()
     app = make_live_app(tmp_path, transport)
 
+    reads: list[str] = []
+
     async def price_loader(symbol: str) -> Price:
         assert symbol == "AAPL"
         if price is None:
             raise RuntimeError("quote unavailable")
-        return price
+        reads.append(symbol)
+        code, amount, currency, age = price
+        observed = None if age is None else datetime.now(UTC) - timedelta(seconds=age)
+        return Price(code, Decimal(amount), currency, observed and observed.isoformat())
 
     app.price_loader = price_loader
     market_plan = create_live_plan(
@@ -763,6 +776,7 @@ async def test_market_order_is_rechecked_at_the_current_price(
         )
 
     assert len(transport.packets) == sent
+    assert reads == ([] if price is None else ["AAPL"])
 
 
 async def test_token_is_not_reissued_while_the_order_is_in_flight(
@@ -811,3 +825,39 @@ async def test_token_is_not_reissued_while_the_order_is_in_flight(
     assert tokens_issued == 2
     assert transport.factory_args == [("token-1", 1)]
     assert len(transport.packets) == 1
+
+
+@pytest.mark.parametrize("failure", [TimeoutError("timed out"), None])
+async def test_new_ticket_after_an_unknown_result_is_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception | None
+) -> None:
+    monkeypatch.setenv("TOSS_ENABLE_MANUAL_LIVE_ORDERS", "1")
+    transport = RecordingTransport(failure=failure)
+    app = make_live_app(tmp_path, transport)
+    first = plan()
+    repriced = create_live_plan(
+        build_preview(
+            account_no="*******8901",
+            account_seq=1,
+            symbol="AAPL",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            quantity="1",
+            limit_price="40",
+            reference_last_price="41",
+            holding_quantity="5",
+            cash_buying_power="500",
+            market="us",
+            currency="USD",
+        ),
+        datetime.now(UTC),
+        ttl_seconds=300,
+    )
+    assert repriced.preview_fingerprint != first.preview_fingerprint
+
+    async with app.run_test(size=(90, 30)):
+        for current in (first, repriced):
+            await app._submit_live_plan(current, live_approval_phrase(build_live_packet(current)))
+
+    # A known result leaves the next ticket alone; an unknown one blocks it.
+    assert len(transport.packets) == (2 if failure is None else 1)

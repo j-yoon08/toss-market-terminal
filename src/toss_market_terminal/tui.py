@@ -813,6 +813,7 @@ class TossMarketApp(App[int]):
         self._ticket_open_lock = asyncio.Lock()
         self._live_submit_lock = asyncio.Lock()
         self._live_attempted_fingerprints: set[str] = set()
+        self._live_unresolved_orders: set[tuple[str, OrderSide]] = set()
         # 테스트 주입 지점(connect_live=False). 실제 앱은 v0.6 읽기 전용
         # account_context만 이 경로로 호출한다.
         self.account_context_loader: Callable[[str], Awaitable[AccountContext]] | None = None
@@ -1520,9 +1521,12 @@ class TossMarketApp(App[int]):
             )
 
         if intent.order_type is OrderType.MARKET:
+            tick = market_price and self._tick_monotonic_for_timestamp(market_price.timestamp)
             if (
                 market_price is None
-                or market_price.symbol != intent.symbol
+                or tick is None
+                or time.monotonic() - tick > self.price_stale_seconds
+                or normalize_symbol(market_price.symbol) != intent.symbol
                 or market_price.currency != intent.currency
             ):
                 raise OrderPreviewError("실행 직전 현재가를 확인할 수 없습니다.")
@@ -1585,61 +1589,72 @@ class TossMarketApp(App[int]):
                 )
                 return
 
-            token_hold = AsyncExitStack()
-            try:
-                fresh_context = await self._load_account_context(plan.intent.symbol)
-                market_price = (
-                    await self._load_price(plan.intent.symbol)
-                    if plan.intent.order_type is OrderType.MARKET
-                    else None
-                )
-                self._revalidate_live_preview(plan, fresh_context, market_price)
-                open_page = await self._load_open_orders(
-                    plan.intent.account_seq, plan.intent.symbol
-                )
-                duplicates = find_open_order_duplicates(
-                    open_page.orders, plan.intent.symbol, plan.intent.side.value
-                )
-                if duplicates:
-                    self.notify(
-                        "같은 종목·방향의 미체결 주문이 있어 새 주문을 차단했습니다.",
-                        title="LIVE ORDER BLOCKED",
-                        severity="error",
-                    )
-                    return
-                await asyncio.to_thread(self.live_audit_log.prepare)
-                # Keep this last: from here to the end of the POST no GET may replace the token.
-                access_token = await token_hold.enter_async_context(self._hold_access_token())
-            except Exception:
+            order_key = (plan.intent.symbol, plan.intent.side)
+            if order_key in self._live_unresolved_orders:
+                # The client order ID covers the reference price, so a new ticket gets a new
+                # ID and the broker would not recognise it as a repeat of the unknown order.
                 self.notify(
-                    "실행 직전 안전 점검에 실패해 주문을 전송하지 않았습니다.",
+                    "같은 종목·방향의 이전 주문 결과를 확인하지 못했습니다. "
+                    "토스 앱에서 주문 내역을 확인한 뒤 프로그램을 다시 시작하세요.",
                     title="LIVE ORDER BLOCKED",
                     severity="error",
                 )
                 return
 
-            # Reserve before crossing the mutation boundary. Any later uncertainty is no-retry.
-            self._live_attempted_fingerprints.add(plan.preview_fingerprint)
-            cancellation = _CancellationState()
-            try:
-                outcome, audit_records, close_failed = await _to_thread_uninterruptibly(
-                    cancellation,
-                    _submit_live_plan_once,
-                    plan,
-                    approval_phrase,
-                    access_token,
-                    plan.intent.account_seq,
-                    self.live_transport_factory,
-                )
-            except Exception:
-                self.notify(
-                    "제출 결과를 확인할 수 없습니다. 재시도하지 말고 주문 내역을 확인하세요.",
-                    title="LIVE ORDER AMBIGUOUS",
-                    severity="error",
-                )
-                return
-            finally:
-                await token_hold.aclose()
+            async with AsyncExitStack() as token_hold:
+                try:
+                    fresh_context = await self._load_account_context(plan.intent.symbol)
+                    market_price = (
+                        await self._load_price(plan.intent.symbol)
+                        if plan.intent.order_type is OrderType.MARKET
+                        else None
+                    )
+                    self._revalidate_live_preview(plan, fresh_context, market_price)
+                    open_page = await self._load_open_orders(
+                        plan.intent.account_seq, plan.intent.symbol
+                    )
+                    duplicates = find_open_order_duplicates(
+                        open_page.orders, plan.intent.symbol, plan.intent.side.value
+                    )
+                    if duplicates:
+                        self.notify(
+                            "같은 종목·방향의 미체결 주문이 있어 새 주문을 차단했습니다.",
+                            title="LIVE ORDER BLOCKED",
+                            severity="error",
+                        )
+                        return
+                    await asyncio.to_thread(self.live_audit_log.prepare)
+                    # Keep this last: from here to the end of the POST no GET may replace the token.
+                    access_token = await token_hold.enter_async_context(self._hold_access_token())
+                except Exception:
+                    self.notify(
+                        "실행 직전 안전 점검에 실패해 주문을 전송하지 않았습니다.",
+                        title="LIVE ORDER BLOCKED",
+                        severity="error",
+                    )
+                    return
+
+                # Reserve before crossing the mutation boundary. Any later uncertainty is no-retry.
+                self._live_attempted_fingerprints.add(plan.preview_fingerprint)
+                self._live_unresolved_orders.add(order_key)
+                cancellation = _CancellationState()
+                try:
+                    outcome, audit_records, close_failed = await _to_thread_uninterruptibly(
+                        cancellation,
+                        _submit_live_plan_once,
+                        plan,
+                        approval_phrase,
+                        access_token,
+                        plan.intent.account_seq,
+                        self.live_transport_factory,
+                    )
+                except Exception:
+                    self.notify(
+                        "제출 결과를 확인할 수 없습니다. 재시도하지 말고 주문 내역을 확인하세요.",
+                        title="LIVE ORDER AMBIGUOUS",
+                        severity="error",
+                    )
+                    return
 
             audit_failed = False
             for record in audit_records:
@@ -1650,6 +1665,8 @@ class TossMarketApp(App[int]):
                 except LiveAuditLogError:
                     audit_failed = True
             self.last_live_outcome = outcome
+            if not isinstance(outcome, LiveOrderAmbiguous):
+                self._live_unresolved_orders.discard(order_key)
 
             if close_failed:
                 self.notify(
