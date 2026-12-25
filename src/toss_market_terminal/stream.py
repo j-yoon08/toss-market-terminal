@@ -121,6 +121,8 @@ class TossMarketStream:
         if market not in {"kr", "us"}:
             raise ValueError("시장은 kr 또는 us여야 합니다.")
         attempt = 0
+        token: str | None = None
+        token_replaced = False
         while True:
             request_id = f"market-{uuid4().hex[:12]}"
             declaration = subscription_declaration(symbol, market, request_id)
@@ -163,6 +165,7 @@ class TossMarketStream:
                                     # healthy subscription. Only reset exponential backoff
                                     # after the server acknowledges the requested topics.
                                     attempt = 0
+                                    token_replaced = False
                                 if event.state == "error":
                                     raise ConnectionError("stream-error")
                                 if event.state == "rejected":
@@ -183,6 +186,12 @@ class TossMarketStream:
                 await asyncio.sleep(delay)
             except InvalidStatus as exc:
                 status_code = getattr(exc.response, "status_code", 0)
+                if status_code == 401 and token is not None and not token_replaced:
+                    # A GET may have replaced the token between reading it and the
+                    # handshake. Recover once; a second 401 is a real auth failure.
+                    token_replaced = True
+                    await self._client.invalidate_token_if_stale(token)
+                    continue
                 if status_code in {401, 403}:
                     yield StreamStatus("auth_error", f"websocket_http_{status_code}")
                     return

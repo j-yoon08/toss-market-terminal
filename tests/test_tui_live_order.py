@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
+import httpx
 import pytest
 from textual.widgets import Input, Static
 
@@ -20,6 +21,8 @@ from tests.test_portfolio import (
     official_open_orders_page,
     official_order,
 )
+from toss_market_terminal.client import TossMarketClient
+from toss_market_terminal.config import Credentials
 from toss_market_terminal.live_audit import LiveAuditLog
 from toss_market_terminal.live_order import (
     LiveOrderAmbiguous,
@@ -760,3 +763,51 @@ async def test_market_order_is_rechecked_at_the_current_price(
         )
 
     assert len(transport.packets) == sent
+
+
+async def test_token_is_not_reissued_while_the_order_is_in_flight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TOSS_ENABLE_MANUAL_LIVE_ORDERS", "1")
+    transport = BlockingTransport()
+    app = make_live_app(tmp_path, transport)
+    tokens_issued = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal tokens_issued
+        if request.url.path == "/oauth2/token":
+            tokens_issued += 1
+            return httpx.Response(
+                200, json={"access_token": f"token-{tokens_issued}", "expires_in": 3600}
+            )
+        if request.headers["authorization"] == "Bearer token-1":
+            return httpx.Response(401, json={"error": "invalid-token"})
+        row = {"symbol": "AAPL", "lastPrice": "40", "currency": "USD", "timestamp": None}
+        return httpx.Response(200, json={"result": [row]})
+
+    current_plan = plan()
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://openapi.tossinvest.com"
+        ) as http_client,
+        app.run_test(size=(90, 30)),
+    ):
+        client = TossMarketClient(Credentials("test-id", "test-secret"), http_client=http_client)
+        app.client = client
+        app.access_token_loader = None
+        order = asyncio.create_task(
+            app._submit_live_plan(
+                current_plan, live_approval_phrase(build_live_packet(current_plan))
+            )
+        )
+        assert await asyncio.to_thread(transport.submit_started.wait, 5)
+        background_get = asyncio.create_task(client.price("AAPL"))
+        await asyncio.sleep(0.05)
+        issued_during_order = tokens_issued
+        transport.submit_release.set()
+        await asyncio.wait_for(asyncio.gather(order, background_get), timeout=5)
+
+    assert issued_during_order == 1
+    assert tokens_issued == 2
+    assert transport.factory_args == [("token-1", 1)]
+    assert len(transport.packets) == 1

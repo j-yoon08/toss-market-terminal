@@ -4,7 +4,8 @@ import asyncio
 import os
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -1460,12 +1461,15 @@ class TossMarketApp(App[int]):
             raise RuntimeError("client-unavailable")
         return await self.client.price(symbol)
 
-    async def _load_access_token(self) -> str:
+    @asynccontextmanager
+    async def _hold_access_token(self) -> AsyncIterator[str]:
         if self.access_token_loader is not None:
-            return await self.access_token_loader()
+            yield await self.access_token_loader()
+            return
         if self.client is None:
             raise RuntimeError("client-unavailable")
-        return await self.client.access_token()
+        async with self.client.hold_token() as token:
+            yield token
 
     def _revalidate_live_preview(
         self,
@@ -1581,6 +1585,7 @@ class TossMarketApp(App[int]):
                 )
                 return
 
+            token_hold = AsyncExitStack()
             try:
                 fresh_context = await self._load_account_context(plan.intent.symbol)
                 market_price = (
@@ -1603,7 +1608,8 @@ class TossMarketApp(App[int]):
                     )
                     return
                 await asyncio.to_thread(self.live_audit_log.prepare)
-                access_token = await self._load_access_token()
+                # Keep this last: from here to the end of the POST no GET may replace the token.
+                access_token = await token_hold.enter_async_context(self._hold_access_token())
             except Exception:
                 self.notify(
                     "실행 직전 안전 점검에 실패해 주문을 전송하지 않았습니다.",
@@ -1632,6 +1638,8 @@ class TossMarketApp(App[int]):
                     severity="error",
                 )
                 return
+            finally:
+                await token_hold.aclose()
 
             audit_failed = False
             for record in audit_records:

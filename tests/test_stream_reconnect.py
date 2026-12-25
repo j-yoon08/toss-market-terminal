@@ -68,6 +68,10 @@ class FakeClient:
         self.calls += 1
         return self._token
 
+    async def invalidate_token_if_stale(self, token: str) -> None:
+        if token == self._token:
+            self._token = "replaced-token"
+
 
 class FakeResponse:
     def __init__(self, status_code: int) -> None:
@@ -226,7 +230,7 @@ async def test_abnormal_close_reconnects(monkeypatch: pytest.MonkeyPatch) -> Non
     assert sleep_calls == [1.0]
 
 
-@pytest.mark.parametrize("status_code", [401, 403])
+@pytest.mark.parametrize("status_code", [403])
 async def test_websocket_auth_error_is_terminal(
     monkeypatch: pytest.MonkeyPatch, status_code: int
 ) -> None:
@@ -316,3 +320,25 @@ async def test_cancellation_during_backoff_sleep_propagates(
         await anext(events)
 
     assert len(fake_connect.calls) == 1
+
+
+async def test_replaced_token_on_handshake_recovers_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from toss_market_terminal import stream as stream_module
+
+    fake_connect, client, _ = _patch_stream(
+        monkeypatch,
+        stream_module,
+        [
+            FakeConnection(open_error=InvalidStatus(FakeResponse(401)))  # type: ignore[arg-type]
+            for _ in range(2)
+        ],
+    )
+    events = [event async for event in TossMarketStream(client).events("AAPL", "us")]  # type: ignore[arg-type]
+
+    assert events[-1] == StreamStatus("auth_error", "websocket_http_401")
+    assert [call["additional_headers"]["Authorization"] for call in fake_connect.calls] == [
+        "Bearer fake-token",
+        "Bearer replaced-token",
+    ]

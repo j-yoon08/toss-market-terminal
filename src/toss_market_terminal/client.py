@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
@@ -31,6 +33,7 @@ from .models import (
 )
 
 API_BASE_URL = "https://openapi.tossinvest.com"
+HELD_TOKEN_MIN_VALIDITY_SECONDS = 30.0
 READ_ONLY_PATHS = frozenset(
     {
         "/api/v1/stocks",
@@ -130,43 +133,57 @@ class TossMarketClient:
         if self._owns_client:
             await self._http.aclose()
 
-    async def access_token(self) -> str:
-        if (
-            self._access_token
-            and time.monotonic() < self._token_expires_at - self._token_refresh_margin
-        ):
+    def _usable_token(self, min_validity: float) -> str | None:
+        if self._access_token and time.monotonic() < self._token_expires_at - min_validity:
             return self._access_token
-        async with self._token_lock:
-            if (
-                self._access_token
-                and time.monotonic() < self._token_expires_at - self._token_refresh_margin
-            ):
-                return self._access_token
-            response = await self._http.post(
-                "/oauth2/token",
-                data={
-                    "grant_type": "client_credentials",
-                    "client_id": self._credentials.client_id,
-                    "client_secret": self._credentials.client_secret,
-                },
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
-            if response.status_code != 200:
-                raise self._sanitized_error(response)
-            try:
-                body = response.json()
-                token = body["access_token"]
-                expires_in = int(body["expires_in"])
-            except (KeyError, TypeError, ValueError) as exc:
-                raise TossApiError(response.status_code, "invalid-token-response") from exc
-            if not isinstance(token, str) or not token:
-                raise TossApiError(response.status_code, "invalid-token-response")
-            self._access_token = token
-            self._token_refresh_margin = min(60.0, max(1.0, expires_in * 0.1))
-            self._token_expires_at = time.monotonic() + max(expires_in, 1)
-            return token
+        return None
 
-    async def _invalidate_token_if_stale(self, token: str) -> None:
+    async def access_token(self) -> str:
+        if token := self._usable_token(self._token_refresh_margin):
+            return token
+        async with self._token_lock:
+            return self._usable_token(self._token_refresh_margin) or await self._issue_token()
+
+    @asynccontextmanager
+    async def hold_token(self) -> AsyncIterator[str]:
+        """Yield a token that this client will not replace until the block exits.
+
+        Issuing a token invalidates the previous one at once, so a background GET
+        that refreshes during an order POST would get that order rejected. Holding
+        the token lock makes such a refresh wait; GETs with a valid token continue.
+        Do not make client requests inside the block: a refresh there would deadlock.
+        """
+        async with self._token_lock:
+            min_validity = max(self._token_refresh_margin, HELD_TOKEN_MIN_VALIDITY_SECONDS)
+            yield self._usable_token(min_validity) or await self._issue_token()
+
+    async def _issue_token(self) -> str:
+        """Issue and cache a token. The caller must hold ``_token_lock``."""
+        response = await self._http.post(
+            "/oauth2/token",
+            data={
+                "grant_type": "client_credentials",
+                "client_id": self._credentials.client_id,
+                "client_secret": self._credentials.client_secret,
+            },
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        if response.status_code != 200:
+            raise self._sanitized_error(response)
+        try:
+            body = response.json()
+            token = body["access_token"]
+            expires_in = int(body["expires_in"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise TossApiError(response.status_code, "invalid-token-response") from exc
+        if not isinstance(token, str) or not token:
+            raise TossApiError(response.status_code, "invalid-token-response")
+        self._access_token = token
+        self._token_refresh_margin = min(60.0, max(1.0, expires_in * 0.1))
+        self._token_expires_at = time.monotonic() + max(expires_in, 1)
+        return token
+
+    async def invalidate_token_if_stale(self, token: str) -> None:
         """Drop the cached token only if it is still exactly the one that failed.
 
         A concurrent caller may have already replaced it (or someone else's
@@ -200,7 +217,7 @@ class TossMarketClient:
             # for the same client, so a stale-token 401 is recovered with
             # exactly one refresh + one retry here -- never a retry loop, and
             # never for anything but this read-only GET path.
-            await self._invalidate_token_if_stale(token)
+            await self.invalidate_token_if_stale(token)
             token = await self.access_token()
             headers["Authorization"] = f"Bearer {token}"
             response = await self._http.request(method, path, params=params, headers=headers)
